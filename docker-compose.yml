@@ -1,0 +1,27 @@
+services:
+  prices:
+    build: .
+    container_name: price-recovery
+    ports:
+      - "8000:8000"
+    volumes:
+      - prices-data:/data
+    environment:
+      DATABASE: /data/prices.db
+      PORT: "8000"
+      # SECRET_KEY only signs flash cookies for this local sample app.
+      SECRET_KEY: "sample-only-secret"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT','8000') + '/healthz', timeout=2)"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  prices-data:

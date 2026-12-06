@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>价目表恢复台</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div>
+    <h1>价目表恢复台</h1>
+    <p class="sub">误提交调价撤销 · 整数分计价 · 按生效时已提交记录重算</p>
+  </div>
+  <div class="status-pill {{ 'ok' if undo_success_batch_id else 'warn' }}">
+    {% if undo_success_batch_id %}
+      样例库已成功撤销批次 #{{ undo_success_batch_id }}
+    {% else %}
+      样例库可成功撤销一批
+    {% endif %}
+  </div>
+</header>
+
+{% with messages = get_flashed_messages(with_categories=true) %}
+  {% if messages %}
+    <div class="flashes">
+      {% for category, message in messages %}
+        <div class="flash {{ category }}">{{ message }}</div>
+      {% endfor %}
+    </div>
+  {% endif %}
+{% endwith %}
+
+{% if undo_result %}
+<section class="card result-card {{ 'result-success' if undo_result.status == 'success' else 'result-blocked' }}">
+  <h2>撤销结果 · 批次 #{{ undo_result.batch_id }}{% if undo_result.title %}《{{ undo_result.title }}》{% endif %}</h2>
+  <p class="result-message">{{ undo_result.message }}</p>
+  {% if undo_result.status == 'rolled_back' %}
+    <div class="result-detail">
+      <span class="badge danger">整批退回</span>
+      现价与调价流水保持原样，未写回任何价格。
+      <ul class="neg-list">
+        {% for item in undo_result.negative_prices %}
+          <li>{{ item.name }}（{{ item.sku }}）重算后为
+            <strong class="neg">{{ item.price_cents | cents }}</strong></li>
+        {% endfor %}
+      </ul>
+    </div>
+  {% elif undo_result.status in ('success', 'cached') %}
+    {% if undo_result.status == 'cached' %}
+      <span class="badge info">缓存结果</span>
+      <span class="muted">{{ undo_result.cache_note }}</span>
+    {% endif %}
+    <table class="prices compare">
+      <thead><tr><th>商品</th><th>恢复前</th><th>恢复后（已写回）</th><th>差额</th></tr></thead>
+      <tbody>
+        {% for row in undo_result.after_products %}
+          {% set before_row = undo_result.before_products[loop.index0] if undo_result.before_products else row %}
+          <tr>
+            <td>{{ row.name }} <span class="sku">{{ row.sku }}</span></td>
+            <td>{{ before_row.price_cents | cents }}</td>
+            <td class="strong">{{ row.price_cents | cents }}</td>
+            <td class="{{ 'delta-up' if row.change_cents > 0 else ('delta-down' if row.change_cents < 0 else 'muted') }}">
+              {{ row.change_cents | signed_cents }}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <p class="muted small">
+      重算快照冻结于批次 #{{ undo_result.snapshot_batch_id }}；
+      {% if undo_result.later_batches %}
+        撤销期间新提交的批次也已纳入重算：
+        {% for lb in undo_result.later_batches %}#{{ lb.id }}《{{ lb.title }}》{% if not loop.last %}、{% endif %}{% endfor %}
+      {% else %}
+        撤销期间没有新提交的批次。
+      {% endif %}
+    </p>
+  {% elif undo_result.status == 'rejected' %}
+    <span class="badge muted-badge">已拒绝</span>
+  {% endif %}
+</section>
+{% endif %}
+
+<main class="grid">
+  <section class="card span2">
+    <h2>现价目表 <span class="muted small">（金额均为整数分）</span></h2>
+    <table class="prices">
+      <thead>
+        <tr><th>商品</th><th>编码</th><th>基础价</th><th>现价</th><th>较基础价</th></tr>
+      </thead>
+      <tbody>
+        {% for p in products %}
+          {% set diff = p.current_price_cents - p.base_price_cents %}
+          <tr>
+            <td>{{ p.name }}</td>
+            <td class="sku">{{ p.sku }}</td>
+            <td class="muted">{{ p.base_price_cents | cents }}</td>
+            <td class="strong">{{ p.current_price_cents | cents }}</td>
+            <td class="{{ 'delta-up' if diff > 0 else ('delta-down' if diff < 0 else 'muted') }}">
+              {{ diff | signed_cents }}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>批量调价</h2>
+    <form method="post" action="{{ url_for('submit_pricing') }}" class="form" id="pricing-form">
+      <label class="field">
+        <span>批次标题（可选）</span>
+        <input type="text" name="title" maxlength="120" placeholder="例如：双十二调整">
+      </label>
+      <fieldset class="field">
+        <legend>选择商品</legend>
+        <div class="checks">
+          {% for p in products %}
+            <label class="check">
+              <input type="checkbox" name="product_ids" value="{{ p.id }}">
+              {{ p.name }} <span class="sku">{{ p.sku }}</span>
+            </label>
+          {% endfor %}
+        </div>
+        <div class="check-actions">
+          <button type="button" class="link-btn" data-select-all>全选</button>
+          <button type="button" class="link-btn" data-clear-all>清空</button>
+        </div>
+      </fieldset>
+      <div class="row">
+        <label class="field">
+          <span>调价方式</span>
+          <select name="mode">
+            <option value="set">设为指定价</option>
+            <option value="increase">在原价上增加</option>
+            <option value="decrease">在原价上减少</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>金额（整数分，例如 1234 = ¥12.34）</span>
+          <input type="number" name="amount_cents" step="1" min="0" required placeholder="1234">
+        </label>
+      </div>
+      <p class="hint">提交时会先校验整批结果；任一商品出现负价则整批拒绝，不写入流水。</p>
+      <button type="submit" class="btn primary">提交调价</button>
+    </form>
+  </section>
+</main>
+
+<section class="card">
+  <h2>调价流水</h2>
+  <p class="muted small">只增不删：撤销会把批次标记为 revoked，并跳过该批次重放其余已提交批次。</p>
+  <div class="batch-list">
+    {% for b in batches %}
+      <article class="batch {{ 'is-revoked' if b.status == 'revoked' else '' }}">
+        <div class="batch-head">
+          <div>
+            <span class="batch-id">#{{ b.id }}</span>
+            <strong>{{ b.title }}</strong>
+            <span class="badge {{ 'ok' if b.status == 'committed' else 'muted-badge' }}">
+              {{ '已提交' if b.status == 'committed' else '已撤销' }}
+            </span>
+            {% if b.seeded %}<span class="badge seed">样例</span>{% endif %}
+          </div>
+          <div class="batch-meta">
+            {{ b.created_at }}{% if b.revoked_at %} · 撤销于 {{ b.revoked_at }}{% endif %}
+          </div>
+        </div>
+        <ul class="adjustments">
+          {% for a in b.adjustments %}
+            <li>
+              <span>{{ a.name }} <span class="sku">{{ a.sku }}</span></span>
+              <span class="op">
+                {% if a.op == 'set' %}设为{% elif a.value_cents >= 0 %}增加{% else %}减少{% endif %}
+              </span>
+              <span class="amount">
+                {% if a.op == 'set' %}
+                  {{ a.value_cents | cents }}
+                {% else %}
+                  {{ (a.value_cents if a.value_cents >= 0 else -a.value_cents) | cents }}
+                {% endif %}
+              </span>
+            </li>
+          {% endfor %}
+        </ul>
+        {% if b.status == 'committed' %}
+          <form method="post" action="{{ url_for('undo', batch_id=b.id) }}"
+                class="undo-form"
+                data-confirm="确定撤销批次 #{{ b.id }}？将按生效时已提交的记录重算其余调价。">
+            <label class="pause-field">
+              模拟恢复计算耗时
+              <input type="number" name="pause_ms" min="0" max="5000" step="100" value="0"> 毫秒
+            </label>
+            <button type="submit" class="btn danger">撤销此批次</button>
+          </form>
+        {% endif %}
+      </article>
+    {% endfor %}
+  </div>
+</section>
+
+{% if attempts %}
+<section class="card">
+  <h2>恢复操作记录 <span class="muted small">（独立审计，不写调价流水）</span></h2>
+  <table class="prices attempts">
+    <thead><tr><th>#</th><th>批次</th><th>结果</th><th>说明</th><th>时间</th></tr></thead>
+    <tbody>
+      {% for a in attempts %}
+        <tr>
+          <td>{{ a.id }}</td>
+          <td>#{{ a.batch_id }}</td>
+          <td>
+            <span class="badge {{ {'success':'ok','cached':'info','rolled_back':'danger','rejected':'muted-badge'}.get(a.status, 'info') }}">
+              {{ a.status }}
+            </span>
+          </td>
+          <td>{{ a.message }}</td>
+          <td class="muted">{{ a.created_at }}</td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
+
+<footer class="foot">
+  <span>金额按整数分存储与计算，页面展示时统一换算成元（保留两位小数）。</span>
+  <span><a href="{{ url_for('api_state') }}">JSON 状态</a> · <a href="{{ url_for('api_attempts') }}">恢复记录</a></span>
+</footer>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
