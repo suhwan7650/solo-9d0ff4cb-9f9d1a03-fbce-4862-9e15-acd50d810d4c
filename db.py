@@ -67,7 +67,34 @@ CREATE TABLE IF NOT EXISTS undo_attempts (
 
 CREATE INDEX IF NOT EXISTS idx_adjustments_batch ON adjustments(batch_id, id);
 CREATE INDEX IF NOT EXISTS idx_batches_status ON batches(status, id);
+
+-- Materialised current prices.  This table is authoritative only while
+-- acceleration_state.status = 'enabled'; until then prices are derived by
+-- replaying the ledger exactly as before.
+CREATE TABLE IF NOT EXISTS current_prices (
+    product_id INTEGER PRIMARY KEY REFERENCES products(id),
+    price_cents INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- One row per database describing the acceleration lifecycle:
+--   disabled  -> no cache (legacy replay path)
+--   preparing -> a backfill is in flight; legacy path keeps serving writes
+--   enabled   -> current_prices is authoritative
+--   failed    -> the last preparation failed; legacy path + retry available
+CREATE TABLE IF NOT EXISTS acceleration_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    status TEXT NOT NULL DEFAULT 'disabled'
+        CHECK (status IN ('disabled', 'preparing', 'enabled', 'failed')),
+    watermark_batch_id INTEGER NOT NULL DEFAULT 0,
+    prep_token INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT,
+    enabled_at TEXT,
+    last_error TEXT
+);
 """
+
+ACCELERATION_PREPARE_ATTEMPTS = 3
 
 PRODUCT_SEED = [
     # sku, name, base price in cents
@@ -176,6 +203,11 @@ def init_db(db_path: str | os.PathLike[str]) -> None:
             count = conn.execute("SELECT COUNT(*) AS n FROM products").fetchone()["n"]
             if count == 0:
                 _seed(conn)
+            # Older databases gain the acceleration tables empty and disabled;
+            # nothing about their existing ledger or replay behaviour changes.
+            conn.execute(
+                "INSERT OR IGNORE INTO acceleration_state (id, status) VALUES (1, 'disabled')"
+            )
     finally:
         conn.close()
 
@@ -226,14 +258,23 @@ def replay_prices(
     *,
     max_batch_id: int | None = None,
     exclude_batch_id: int | None = None,
+    base_prices: dict[int, int] | None = None,
+    min_batch_id: int = 0,
 ) -> dict[int, int]:
     """Replay committed batches from base prices.
 
     ``max_batch_id`` freezes the ledger at the effective instant of an undo;
     batches created during the recovery calculation (with a larger id) are
     deliberately left out of the snapshot calculation.
+
+    ``base_prices`` / ``min_batch_id`` let the acceleration backfill start
+    from prices already accumulated up to a watermark and only replay the
+    batches that were committed after it.
     """
-    prices = {row["id"]: row["base_price_cents"] for row in products(conn)}
+    if base_prices is None:
+        prices = {row["id"]: row["base_price_cents"] for row in products(conn)}
+    else:
+        prices = dict(base_prices)
     where = ["b.status = 'committed'"]
     params: list[Any] = []
     if max_batch_id is not None:
@@ -242,6 +283,9 @@ def replay_prices(
     if exclude_batch_id is not None:
         where.append("b.id != ?")
         params.append(exclude_batch_id)
+    if min_batch_id:
+        where.append("b.id >= ?")
+        params.append(min_batch_id)
     rows = conn.execute(
         f"""
         SELECT a.product_id, a.op, a.value_cents
@@ -273,6 +317,80 @@ def negative_prices(prices: dict[int, int], product_rows: Iterable[sqlite3.Row])
                 }
             )
     return result
+
+
+def acceleration_state(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Return the acceleration lifecycle row (defaulting to disabled)."""
+    row = conn.execute("SELECT * FROM acceleration_state WHERE id = 1").fetchone()
+    if row is None:
+        return {
+            "status": "disabled",
+            "watermark_batch_id": 0,
+            "prep_token": 0,
+            "started_at": None,
+            "enabled_at": None,
+            "last_error": None,
+        }
+    return dict(row)
+
+
+def read_current_prices(conn: sqlite3.Connection) -> dict[int, int]:
+    return {
+        row["product_id"]: row["price_cents"]
+        for row in conn.execute("SELECT product_id, price_cents FROM current_prices")
+    }
+
+
+def write_current_prices(conn: sqlite3.Connection, prices: dict[int, int], when: str) -> None:
+    """Replace the whole materialised price snapshot inside a write txn."""
+    conn.execute("DELETE FROM current_prices")
+    conn.executemany(
+        "INSERT INTO current_prices (product_id, price_cents, updated_at) VALUES (?, ?, ?)",
+        [(pid, price, when) for pid, price in prices.items()],
+    )
+
+
+def upsert_current_prices(conn: sqlite3.Connection, prices: dict[int, int], when: str) -> None:
+    """Update only the touched rows of an already complete cache."""
+    conn.executemany(
+        "INSERT INTO current_prices (product_id, price_cents, updated_at) VALUES (?, ?, ?) "
+        "ON CONFLICT (product_id) DO UPDATE SET "
+        "price_cents = excluded.price_cents, updated_at = excluded.updated_at",
+        [(pid, price, when) for pid, price in prices.items()],
+    )
+
+
+def ensure_acceleration_tables(db_path: str | os.PathLike[str]) -> None:
+    """Create acceleration tables in an old database without seeding anything.
+
+    ``init_db`` runs at app start, but an operator may enable acceleration on a
+    database opened by an older build; this keeps that safe even if the schema
+    was never upgraded.
+    """
+    conn = connect(db_path)
+    try:
+        conn.executescript(SCHEMA)
+        with write_transaction(conn):
+            conn.execute(
+                "INSERT OR IGNORE INTO acceleration_state (id, status) VALUES (1, 'disabled')"
+            )
+    finally:
+        conn.close()
+
+
+def effective_prices(conn: sqlite3.Connection) -> dict[int, int]:
+    """Prices used for reads: cached when enabled, replayed otherwise."""
+    state = acceleration_state(conn)
+    if state["status"] == "enabled":
+        cached = read_current_prices(conn)
+        product_ids = {row["id"] for row in products(conn)}
+        if set(cached) == product_ids:
+            return cached
+    return replay_prices(conn)
+
+
+def cache_is_complete(conn: sqlite3.Connection, product_rows: list[sqlite3.Row]) -> bool:
+    return set(read_current_prices(conn)) == {row["id"] for row in product_rows}
 
 
 def default_title(title: Any) -> str:
@@ -370,7 +488,20 @@ def create_batch(
                 raise ValidationError(
                     "存在未知商品编号：" + "、".join(f"#{pid}" for pid in missing)
                 )
-            current = replay_prices(conn)
+            accel = acceleration_state(conn)
+            accelerated = accel["status"] == "enabled"
+            if accelerated:
+                # Fast path: the materialised prices are authoritative, so the
+                # whole history does not need to be replayed for validation.
+                current = read_current_prices(conn)
+                if not cache_is_complete(conn, product_rows):
+                    raise ValidationError(
+                        "提速数据缺失，请在原网页重新准备提速后再提交。",
+                        details={"acceleration_status": accel["status"]},
+                        http_status=409,
+                    )
+            else:
+                current = replay_prices(conn)
             candidate = dict(current)
             for item in instructions:
                 pid = item["product_id"]
@@ -392,6 +523,12 @@ def create_batch(
                     "INSERT INTO adjustments (batch_id, product_id, op, value_cents) VALUES (?, ?, ?, ?)",
                     (batch_id, item["product_id"], item["op"], item["value_cents"]),
                 )
+            if accelerated:
+                # Keep the cache authoritative in the same transaction as the
+                # ledger append, so concurrent writers stay serialized.
+                touched = {item["product_id"]: candidate[item["product_id"]]
+                           for item in instructions}
+                upsert_current_prices(conn, touched, created_at)
         return {
             "batch_id": batch_id,
             "title": title,
@@ -436,7 +573,8 @@ def state_snapshot(db_path: str | os.PathLike[str]) -> dict[str, Any]:
     conn = connect(db_path)
     try:
         product_rows = products(conn)
-        prices = replay_prices(conn)
+        prices = effective_prices(conn)
+        accel = acceleration_state(conn)
         result = conn.execute("SELECT batch_id FROM undo_results LIMIT 1").fetchone()
         return {
             "products": [
@@ -451,6 +589,12 @@ def state_snapshot(db_path: str | os.PathLike[str]) -> dict[str, Any]:
             ],
             "batches": fetch_batches(conn),
             "undo_success_batch_id": result["batch_id"] if result else None,
+            "acceleration": {
+                "status": accel["status"],
+                "watermark_batch_id": accel["watermark_batch_id"],
+                "enabled_at": accel["enabled_at"],
+                "last_error": accel["last_error"],
+            },
         }
     finally:
         conn.close()

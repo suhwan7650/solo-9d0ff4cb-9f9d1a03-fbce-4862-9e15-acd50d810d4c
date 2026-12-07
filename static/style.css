@@ -163,3 +163,11 @@ fieldset.field { border: 1px solid var(--line); border-radius: 10px; padding: 10
   main.grid { grid-template-columns: 1fr; }
   .row { grid-template-columns: 1fr; }
 }
+
+/* Acceleration (materialised current-price cache) controls. */
+.accel-card { border-color: rgba(106,169,255,.35); }
+.accel-head { display: flex; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+.accel-head h2 { margin-bottom: 6px; }
+.accel-head .hint { max-width: 56ch; }
+.accel-side { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.accel-form { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }

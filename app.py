@@ -10,6 +10,7 @@ from flask import Flask, jsonify, request, render_template, redirect, url_for, f
 
 import db
 import recovery
+from acceleration import enable as enable_acceleration
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -40,7 +41,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     def database() -> str:
         return app.config["DATABASE"]
 
-    def render_index(undo_result: dict | None = None, batch_id: int | None = None):
+    def render_index(undo_result: dict | None = None, batch_id: int | None = None,
+                     accel_result: dict | None = None):
         snapshot = db.state_snapshot(database())
         # Only expose the first successful undo result from the cache; a
         # cached re-submission must show the same before/after numbers.
@@ -49,8 +51,10 @@ def create_app(test_config: dict | None = None) -> Flask:
             products=snapshot["products"],
             batches=snapshot["batches"],
             undo_success_batch_id=snapshot["undo_success_batch_id"],
+            acceleration=snapshot["acceleration"],
             attempts=recovery.undo_attempts(database()),
             undo_result=undo_result,
+            accel_result=accel_result,
         )
 
     # ---- HTML pages -----------------------------------------------------
@@ -120,6 +124,27 @@ def create_app(test_config: dict | None = None) -> Flask:
         flash(result.get("cache_note") or result.get("message", ""), category)
         return render_index(undo_result=result, batch_id=batch_id)
 
+    @app.post("/accelerate")
+    def accelerate():
+        """Operator action on the original page: backfill the fast path."""
+        try:
+            pause_ms = max(0, min(int(request.form.get("pause_ms", "0") or 0), 5000))
+        except ValueError:
+            pause_ms = 0
+
+        result = enable_acceleration(
+            database(),
+            pause_hook=lambda phase: time.sleep(pause_ms / 1000) if pause_ms else None,
+        )
+        category = {
+            "enabled": "success",
+            "already_enabled": "info",
+            "failed": "error",
+            "superseded": "info",
+        }.get(result["status"], "info")
+        flash(result.get("message", ""), category)
+        return render_index(accel_result=result)
+
     # ---- JSON API, useful for scripting and the test suite --------------
     @app.get("/api/state")
     def api_state():
@@ -164,6 +189,28 @@ def create_app(test_config: dict | None = None) -> Flask:
     @app.get("/api/undo-attempts")
     def api_attempts():
         return jsonify({"attempts": recovery.undo_attempts(database(), limit=50)})
+
+    @app.post("/api/accelerate")
+    def api_accelerate():
+        payload = request.get_json(silent=True) or {}
+        try:
+            pause_ms = max(0, min(int(payload.get("pause_ms", 0) or 0), 5000))
+        except (TypeError, ValueError):
+            pause_ms = 0
+        result = enable_acceleration(
+            database(),
+            pause_hook=lambda phase: time.sleep(pause_ms / 1000) if pause_ms else None,
+        )
+        status = 200 if result["status"] in ("enabled", "already_enabled") else 409
+        return jsonify(result), status
+
+    @app.get("/api/acceleration")
+    def api_acceleration():
+        conn = db.connect(database())
+        try:
+            return jsonify(db.acceleration_state(conn))
+        finally:
+            conn.close()
 
     @app.get("/healthz")
     def healthz():

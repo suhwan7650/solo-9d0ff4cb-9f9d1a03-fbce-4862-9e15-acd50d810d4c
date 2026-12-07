@@ -21,6 +21,51 @@
   </div>
 </header>
 
+<section class="card accel-card">
+  <div class="accel-head">
+    <div>
+      <h2>提交提速 <span class="muted small">（现价缓存）</span></h2>
+      {% if acceleration.status == 'enabled' %}
+        <p class="hint">
+          已启用：提交时只读取现价缓存，不再重放历史调价指令；回执仍给出该批生效后的全表价格。
+          启用时的现价已纳入此前已生效的全部改动。
+        </p>
+      {% elif acceleration.status == 'preparing' %}
+        <p class="hint">
+          提速准备进行中：准备期间调价与撤销照常提交并生效，仍按原流程重放校验。
+        </p>
+      {% elif acceleration.status == 'failed' %}
+        <p class="hint">
+          上次准备未完成：{{ acceleration.last_error }}。期间调价与撤销照常生效，可重新准备。
+        </p>
+      {% else %}
+        <p class="hint">
+          旧库仍逐批重放历史调价来校验与计价。可在此一次性回填现价缓存；准备失败或中断时仍按原流程调价，也可重做准备。
+        </p>
+      {% endif %}
+    </div>
+    <div class="accel-side">
+      <span class="badge {{ {'enabled':'ok','preparing':'info','failed':'danger','disabled':'muted-badge'}.get(acceleration.status, 'info') }}">
+        {{ {'enabled':'已启用','preparing':'准备中','failed':'准备失败','disabled':'未启用'}.get(acceleration.status, acceleration.status) }}
+      </span>
+      {% if acceleration.status == 'enabled' %}
+        <span class="muted small">水位 #{{ acceleration.watermark_batch_id }}</span>
+      {% endif %}
+      {% if acceleration.status != 'enabled' %}
+        <form method="post" action="{{ url_for('accelerate') }}" class="accel-form">
+          <label class="pause-field">
+            模拟计算耗时
+            <input type="number" name="pause_ms" min="0" max="5000" step="100" value="0"> 毫秒
+          </label>
+          <button type="submit" class="btn primary">
+            {{ '重新准备' if acceleration.status in ('failed', 'preparing') else '启用提速' }}
+          </button>
+        </form>
+      {% endif %}
+    </div>
+  </div>
+</section>
+
 {% with messages = get_flashed_messages(with_categories=true) %}
   {% if messages %}
     <div class="flashes">
@@ -30,6 +75,13 @@
     </div>
   {% endif %}
 {% endwith %}
+
+{% if accel_result and accel_result.status == 'failed' %}
+<section class="card result-card result-blocked">
+  <h2>提速准备结果</h2>
+  <p class="result-message">{{ accel_result.message }}</p>
+</section>
+{% endif %}
 
 {% if undo_result %}
 <section class="card result-card {{ 'result-success' if undo_result.status == 'success' else 'result-blocked' }}">

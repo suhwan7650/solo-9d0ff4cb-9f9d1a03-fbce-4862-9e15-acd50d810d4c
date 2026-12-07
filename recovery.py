@@ -199,7 +199,7 @@ def undo_batch(
                 )
                 return {**rollback, "attempt_id": attempt_id}, 200
 
-            before = db.replay_prices(conn)
+            before = db.effective_prices(conn)
             later = [
                 b for b in db.latest_batches_after(conn, batch_id)
                 if b["id"] > start_max_batch_id
@@ -228,6 +228,11 @@ def undo_batch(
                 "INSERT INTO undo_results (batch_id, result_json, created_at) VALUES (?, ?, ?)",
                 (batch_id, json.dumps(result, ensure_ascii=False), revoked_at),
             )
+            if db.acceleration_state(conn)["status"] == "enabled":
+                # The recovery recalculation is new effective state; refresh
+                # the materialised prices in the same transaction so later
+                # commits validate against the recovered prices.
+                db.write_current_prices(conn, after, revoked_at)
             return result, 200
     finally:
         conn.close()

@@ -16,6 +16,11 @@ Scenarios (run on one fresh sample database, in this order):
 
 `rollback` does not consume the one-success allowance, so both scenarios fit in
 a single fresh database.
+
+Scenario group ``accelerate`` (fresh database required) demonstrates the fast
+commit path: long ledger, enabling on an old database while an undo lands
+during the preparation, and two concurrent decreases where only one may
+succeed.
 """
 from __future__ import annotations
 
@@ -131,6 +136,79 @@ def scenario_success() -> None:
     print("HTTP", code, rejected.get("error"))
 
 
+def scenario_accelerate() -> None:
+    _, state = call("GET", "/api/state")
+    show("初始（未启用提速）", state)
+    accel = state.get("acceleration", {})
+    print("提速状态：", accel.get("status"))
+
+    # 1. Long ledger on the legacy path.
+    before = {p["id"]: p["current_price_cents"] for p in state["products"]}
+    for i in range(30):
+        code, body = call("POST", "/api/batches", {
+            "title": f"长流水 {i + 1}", "mode": "increase",
+            "product_ids": [1], "amount_cents": 1,
+        })
+        if code != 201:
+            print("  长流水提交失败：", code, body)
+            return
+    print(f"\n== 长流水：已提交 30 笔（保温杯 {before[1]} → "
+          f"{body['prices']['1']} 分） ==")
+
+    # 2. Enable acceleration while a successful undo runs mid-preparation.
+    undo = {}
+
+    def undo_worker():
+        code, payload = call("POST", "/api/undo/2")
+        undo["code"], undo["body"] = code, payload
+
+    thread = threading.Thread(target=undo_worker)
+    thread.start()
+    time.sleep(0.1)
+    code, enabled = call("POST", "/api/accelerate", {"pause_ms": 800})
+    thread.join()
+    print("\n== 准备提速（期间撤销批次 #2） ==")
+    print("启用 HTTP", code, json.dumps(
+        {k: enabled.get(k) for k in ("status", "watermark_batch_id", "message")},
+        ensure_ascii=False))
+    print("撤销 HTTP", undo.get("code"), (undo.get("body") or {}).get("status"))
+    _, after = call("GET", "/api/state")
+    show("启用后", after)
+    print("  提速状态：", after["acceleration"]["status"],
+          "· 水位 #", after["acceleration"]["watermark_batch_id"])
+
+    # 3. Fast-path receipt still carries the whole price table.
+    code, receipt = call("POST", "/api/batches", {
+        "title": "提速后提交", "mode": "set", "product_ids": [4], "amount_cents": 9900,
+    })
+    print("\n== 提速后提交（回执仍给出全表价格） ==")
+    print("HTTP", code, "batch #", receipt.get("batch_id"),
+          "· 回执商品数：", len(receipt.get("prices", {})))
+    print("  机械键盘报价：", receipt.get("prices", {}).get("4", "?"))
+
+    # 4. Two concurrent decreases that jointly go negative.
+    barrier = threading.Barrier(2)
+    race = {}
+
+    def decrease(name):
+        barrier.wait()
+        payload = {"title": name, "mode": "decrease", "product_ids": [1], "amount_cents": 2000}
+        race[name] = call("POST", "/api/batches", payload)
+
+    threads = [threading.Thread(target=decrease, args=(n,)) for n in ("甲", "乙")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    print("\n== 两笔并发降价（单独合法，合起来为负） ==")
+    ok = [code for code, _ in race.values() if code == 201]
+    for name, (code, body) in race.items():
+        print(f"  {name}: HTTP {code}", "成功" if code == 201 else body.get("error", ""))
+    print("  成功笔数：", len(ok), "（应为 1）")
+    _, final = call("GET", "/api/state")
+    show("并发后", final)
+
+
 def main() -> None:
     _, state = call("GET", "/api/state")
     print("server:", BASE)
@@ -140,6 +218,8 @@ def main() -> None:
         scenario_rollback()
     if SCENARIO in ("all", "success"):
         scenario_success()
+    if SCENARIO in ("accelerate",):
+        scenario_accelerate()
 
     _, attempts = call("GET", "/api/undo-attempts")
     print("\n== 恢复操作记录（独立审计表）==")
